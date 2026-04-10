@@ -7,6 +7,8 @@ import math
 import numpy as np
 import cv2
 
+from enum import Enum, auto
+
 from PyQt6.QtWidgets import QWidget, QSizePolicy
 from PyQt6.QtCore import Qt, QRectF, QPointF, QTimer, pyqtSignal
 from PyQt6.QtGui import (
@@ -14,6 +16,12 @@ from PyQt6.QtGui import (
 )
 
 from ui.styles import COLORS
+
+
+class CompareMode(Enum):
+    SLIDER = auto()
+    SIDE_BY_SIDE = auto()
+    TOGGLE_AB = auto()
 
 
 class SplitCompareViewer(QWidget):
@@ -29,6 +37,7 @@ class SplitCompareViewer(QWidget):
 
     detection_clicked = pyqtSignal(int)   # index of clicked bbox
     roi_drawn = pyqtSignal(list)          # [x1, y1, x2, y2] image coords
+    roi_list_changed = pyqtSignal(list)   # list of [x1,y1,x2,y2]
 
     # Product color palette
     PALETTE = [
@@ -72,11 +81,19 @@ class SplitCompareViewer(QWidget):
         self._heatmap_enabled = False
         self._heatmap_pixmap = None
 
-        # ROI
+        # ROI (multiple regions)
         self._roi_mode = False
         self._roi_rect = None
         self._drawing_roi = False
         self._roi_start = QPointF()
+        self._roi_list = []  # list of QRectF image coords
+
+        # Compare layout
+        self._compare_mode = CompareMode.SLIDER
+        self._toggle_show_raw = True  # for TOGGLE_AB
+
+        # Focus mode: dim non-selected boxes
+        self._focus_mode = False
 
         # Mouse state
         self._dragging_split = False
@@ -127,8 +144,28 @@ class SplitCompareViewer(QWidget):
 
     def clear_roi(self):
         self._roi_rect = None
+        self._roi_list.clear()
         self._roi_mode = False
         self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def set_compare_mode(self, mode: CompareMode):
+        self._compare_mode = mode
+        self.update()
+
+    def flip_ab_toggle(self):
+        if self._compare_mode == CompareMode.TOGGLE_AB:
+            self._toggle_show_raw = not self._toggle_show_raw
+            self.update()
+
+    def set_focus_mode(self, enabled: bool):
+        self._focus_mode = bool(enabled)
+        self.update()
+
+    def set_roi_presets(self, rects: list):
+        """rects: list of [x1,y1,x2,y2]"""
+        self._roi_list = [QRectF(float(r[0]), float(r[1]), float(r[2] - r[0]), float(r[3] - r[1]))
+                          for r in rects]
         self.update()
 
     def toggle_heatmap(self, enabled):
@@ -187,8 +224,25 @@ class SplitCompareViewer(QWidget):
         divider_x = int(self.width() * self._split_pos)
         has_both = self._raw_pixmap and self._ann_pixmap and self._split_enabled
 
-        # ── Draw images ──
-        if has_both:
+        # ── Draw images (compare modes) ──
+        if self._compare_mode == CompareMode.TOGGLE_AB and has_both:
+            pm = self._raw_pixmap if self._toggle_show_raw else self._ann_pixmap
+            if pm:
+                painter.save()
+                painter.translate(o)
+                painter.scale(s, s)
+                painter.drawPixmap(0, 0, pm)
+                painter.restore()
+        elif self._compare_mode == CompareMode.SIDE_BY_SIDE and has_both:
+            half_w = self.width() // 2
+            for i, pm in enumerate((self._raw_pixmap, self._ann_pixmap)):
+                painter.save()
+                painter.setClipRect(half_w * i, 0, half_w, self.height())
+                painter.translate(o)
+                painter.scale(s, s)
+                painter.drawPixmap(0, 0, pm)
+                painter.restore()
+        elif has_both:
             for side in ("left", "right"):
                 pm = self._raw_pixmap if side == "left" else self._ann_pixmap
                 clip_x = 0 if side == "left" else divider_x
@@ -213,7 +267,7 @@ class SplitCompareViewer(QWidget):
             painter.save()
             painter.translate(o)
             painter.scale(s, s)
-            painter.setOpacity(0.55)
+            painter.setOpacity(0.65)
             painter.drawPixmap(0, 0, self._heatmap_pixmap)
             painter.setOpacity(1.0)
             painter.restore()
@@ -223,17 +277,19 @@ class SplitCompareViewer(QWidget):
             for i, det in enumerate(self._detections):
                 self._draw_detection_widget(painter, i, det, s)
 
-        # ── ROI ──
-        if self._roi_rect:
-            tl = self._to_widget(QPointF(self._roi_rect.x(), self._roi_rect.y()))
-            br = self._to_widget(QPointF(self._roi_rect.right(), self._roi_rect.bottom()))
+        # ── ROI (in-progress + saved) ──
+        for rect in list(self._roi_list) + ([self._roi_rect] if self._roi_rect else []):
+            if rect is None:
+                continue
+            tl = self._to_widget(QPointF(rect.x(), rect.y()))
+            br = self._to_widget(QPointF(rect.right(), rect.bottom()))
             pen = QPen(QColor(COLORS["info"]), 2, Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.setBrush(QColor(88, 166, 255, 30))
             painter.drawRect(QRectF(tl, br))
 
-        # ── Divider ──
-        if has_both:
+        # ── Divider (slider mode only) ──
+        if has_both and self._compare_mode == CompareMode.SLIDER:
             self._draw_divider(painter, divider_x)
 
         painter.end()
@@ -251,11 +307,16 @@ class SplitCompareViewer(QWidget):
 
         is_hl = (idx == self._highlighted_idx)
         is_fl = (idx == self._flash_idx and self._flash_visible)
+        dimmed = self._focus_mode and self._highlighted_idx >= 0 and idx != self._highlighted_idx
 
         if is_hl or is_fl:
             color = QColor(COLORS["info"])
             pw = 3
             fill = QColor(88, 166, 255, 50)
+        elif dimmed:
+            pw = 1
+            color = QColor(color.red(), color.green(), color.blue(), 90)
+            fill = QColor(color.red(), color.green(), color.blue(), 8)
         else:
             pw = 2
             fill = QColor(color.red(), color.green(), color.blue(), 20)
@@ -304,24 +365,45 @@ class SplitCompareViewer(QWidget):
     # ── Heatmap generation ──────────────────────────────────
 
     def _generate_heatmap(self):
+        """
+        Semantic overlay: red channel emphasis for voids (missing), green for detections.
+        Alpha scales with model confidence where available.
+        """
         pm = self._raw_pixmap or self._ann_pixmap
-        if not pm or not self._void_detections:
+        if not pm:
             self._heatmap_pixmap = None
             return
         w, h = pm.width(), pm.height()
-        heatmap = np.zeros((h, w), dtype=np.float32)
-        for void in self._void_detections:
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+
+        # Missing / void — red
+        for void in self._void_detections or []:
             x1, y1, x2, y2 = [max(0, int(v)) for v in void['bbox']]
             x2, y2 = min(x2, w), min(y2, h)
-            heatmap[y1:y2, x1:x2] += 1.0
-        if heatmap.max() > 0:
-            ks = max(31, int(min(w, h) * 0.08)) | 1
-            heatmap = cv2.GaussianBlur(heatmap, (ks, ks), 0)
-            heatmap /= heatmap.max()
-        colored = cv2.applyColorMap((heatmap * 255).astype(np.uint8), cv2.COLORMAP_JET)
-        colored = cv2.cvtColor(colored, cv2.COLOR_BGR2RGBA)
-        colored[:, :, 3] = (heatmap * 180).astype(np.uint8)
-        qimg = QImage(colored.data, w, h, 4 * w, QImage.Format.Format_RGBA8888).copy()
+            conf = float(void.get('combined_confidence', void.get('confidence', 0.5)))
+            a = int(80 + 120 * max(0.0, min(1.0, conf)))
+            rgba[y1:y2, x1:x2, 0] = np.maximum(rgba[y1:y2, x1:x2, 0], 220)
+            rgba[y1:y2, x1:x2, 3] = np.maximum(rgba[y1:y2, x1:x2, 3], a)
+
+        # Detected products — green, opacity ∝ confidence
+        for det in self._detections or []:
+            x1, y1, x2, y2 = [max(0, int(v)) for v in det['bbox']]
+            x2, y2 = min(x2, w), min(y2, h)
+            conf = float(det.get('combined_confidence', det.get('confidence', 0.5)))
+            a = int(60 + 165 * max(0.0, min(1.0, conf)))
+            rgba[y1:y2, x1:x2, 1] = np.maximum(rgba[y1:y2, x1:x2, 1], 200)
+            rgba[y1:y2, x1:x2, 3] = np.maximum(rgba[y1:y2, x1:x2, 3], a)
+
+        if not np.any(rgba[:, :, 3]):
+            self._heatmap_pixmap = None
+            return
+
+        ks = max(15, int(min(w, h) * 0.06)) | 1
+        for c in range(4):
+            rgba[:, :, c] = cv2.GaussianBlur(rgba[:, :, c], (ks, ks), 0)
+
+        rgba = np.ascontiguousarray(rgba)
+        qimg = QImage(rgba.data, w, h, 4 * w, QImage.Format.Format_RGBA8888).copy()
         self._heatmap_pixmap = QPixmap.fromImage(qimg)
 
     # ── Mouse events ────────────────────────────────────────
@@ -340,7 +422,8 @@ class SplitCompareViewer(QWidget):
         pos = event.position()
         dx = self.width() * self._split_pos
 
-        if self._split_enabled and self._raw_pixmap and self._ann_pixmap and abs(pos.x() - dx) < 16:
+        if (self._compare_mode == CompareMode.SLIDER and self._split_enabled and
+                self._raw_pixmap and self._ann_pixmap and abs(pos.x() - dx) < 16):
             self._dragging_split = True
             return
 
@@ -384,7 +467,8 @@ class SplitCompareViewer(QWidget):
             return
         # Cursor
         dx = self.width() * self._split_pos
-        if self._split_enabled and self._raw_pixmap and self._ann_pixmap and abs(pos.x() - dx) < 16:
+        if (self._compare_mode == CompareMode.SLIDER and self._split_enabled and
+                self._raw_pixmap and self._ann_pixmap and abs(pos.x() - dx) < 16):
             self.setCursor(Qt.CursorShape.SplitHCursor)
         elif self._roi_mode:
             self.setCursor(Qt.CursorShape.CrossCursor)
@@ -399,8 +483,13 @@ class SplitCompareViewer(QWidget):
             self._roi_mode = False
             self.setCursor(Qt.CursorShape.ArrowCursor)
             if self._roi_rect and self._roi_rect.width() > 5 and self._roi_rect.height() > 5:
-                self.roi_drawn.emit([int(self._roi_rect.x()), int(self._roi_rect.y()),
-                                     int(self._roi_rect.right()), int(self._roi_rect.bottom())])
+                box = [int(self._roi_rect.x()), int(self._roi_rect.y()),
+                       int(self._roi_rect.right()), int(self._roi_rect.bottom())]
+                self._roi_list.append(QRectF(self._roi_rect))
+                self._roi_rect = None
+                self.roi_drawn.emit(box)
+                self.roi_list_changed.emit([[int(r.x()), int(r.y()), int(r.right()), int(r.bottom())]
+                                            for r in self._roi_list])
         if self._panning:
             self._panning = False
 

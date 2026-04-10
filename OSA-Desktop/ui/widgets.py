@@ -32,16 +32,28 @@ from ui.styles import COLORS
 # ── Gradient Header Banner ──────────────────────────────────
 
 class GradientHeader(QWidget):
-    """Painted gradient banner matching Streamlit's #667eea → #764ba2."""
+    """Control-center header with global pipeline state."""
 
-    def __init__(self, title="🛒 Intelligent Retail Shelf Analysis",
-                 subtitle="AI-powered product detection · inventory tracking · restocking intelligence",
+    def __init__(self, title="OSA Control Center",
+                 subtitle="Industrial shelf vision · analysis · reporting",
                  parent=None):
         super().__init__(parent)
         self.title = title
         self.subtitle = subtitle
+        self.state_text = "IDLE"
+        self.workspace_text = ""
         self.setFixedHeight(100)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def set_state(self, state: str, workspace: str = ""):
+        self.state_text = state
+        self.workspace_text = workspace or ""
+        self.update()
+
+    def set_titles(self, title: str, subtitle: str):
+        self.title = title
+        self.subtitle = subtitle
+        self.update()
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -80,6 +92,16 @@ class GradientHeader(QWidget):
         painter.setFont(sub_font)
         sub_rect = QRectF(rect.x(), rect.y() + 56, rect.width(), 24)
         painter.drawText(sub_rect, Qt.AlignmentFlag.AlignCenter, self.subtitle)
+
+        # Status chip (bottom center)
+        chip = f"{self.state_text}"
+        if self.workspace_text:
+            chip = f"{self.workspace_text} · {chip}"
+        painter.setPen(QColor(255, 255, 255, 210))
+        chip_font = QFont("Helvetica Neue", 10, QFont.Weight.DemiBold)
+        painter.setFont(chip_font)
+        painter.drawText(QRectF(rect.x(), rect.y() + 78, rect.width(), 18),
+                         Qt.AlignmentFlag.AlignCenter, chip)
 
         painter.end()
 
@@ -277,6 +299,8 @@ class StockTable(QTableWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
         self.setColumnCount(len(self.HEADERS))
         self.setHorizontalHeaderLabels(self.HEADERS)
         self.horizontalHeader().setStretchLastSection(True)
@@ -713,43 +737,64 @@ class ToastManager:
 # ── Collapsible Log Console ────────────────────────────────
 
 class LogConsole(QWidget):
-    """Retractable developer console for streaming pipeline logs."""
+    """Dock-style log with level filter, search, and copy."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        from PyQt6.QtWidgets import QTextEdit
+        from PyQt6.QtWidgets import QTextEdit, QComboBox, QLineEdit
+
+        self._entries = []  # list of dict: level, html line, plain
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        # Toggle header
-        self.header_btn = QPushButton("  ▶  Developer Console")
-        self.header_btn.setFixedHeight(32)
+        # Toolbar row
+        tool = QHBoxLayout()
+        tool.setContentsMargins(8, 4, 8, 4)
+        tool.setSpacing(8)
+
+        self.header_btn = QPushButton("  ▶  Log")
+        self.header_btn.setFixedHeight(28)
         self.header_btn.setStyleSheet(f"""
             QPushButton {{
-                background: {COLORS['bg_secondary']};
+                background: transparent;
                 color: {COLORS['text_muted']};
-                border: 1px solid {COLORS['border']};
-                border-radius: 0;
+                border: none;
                 text-align: left;
-                padding-left: 12px;
-                font-family: 'Menlo', 'Consolas', monospace;
                 font-size: 11px;
                 font-weight: 600;
             }}
-            QPushButton:hover {{
-                color: {COLORS['text_primary']};
-                background: {COLORS['bg_hover']};
-            }}
+            QPushButton:hover {{ color: {COLORS['text_primary']}; }}
         """)
         self.header_btn.clicked.connect(self.toggle)
-        layout.addWidget(self.header_btn)
+        tool.addWidget(self.header_btn)
+
+        self.level_filter = QComboBox()
+        self.level_filter.addItems(["ALL", "DEBUG", "INFO", "WARNING", "ERROR"])
+        self.level_filter.setFixedWidth(110)
+        self.level_filter.currentIndexChanged.connect(self._apply_filter)
+        tool.addWidget(self.level_filter)
+
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Search…")
+        self.search_edit.textChanged.connect(self._apply_filter)
+        tool.addWidget(self.search_edit, stretch=1)
+
+        self.btn_copy = QPushButton("Copy")
+        self.btn_copy.setProperty("class", "secondary")
+        self.btn_copy.setFixedHeight(26)
+        self.btn_copy.clicked.connect(self._copy_all)
+        tool.addWidget(self.btn_copy)
+
+        layout.addLayout(tool)
 
         # Log text area
+        from PyQt6.QtWidgets import QTextEdit
+
         self.log_area = QTextEdit()
         self.log_area.setReadOnly(True)
-        self.log_area.setVisible(False)
-        self.log_area.setFixedHeight(180)
+        self.log_area.setVisible(True)
+        self.log_area.setMinimumHeight(160)
         self.log_area.setStyleSheet(f"""
             QTextEdit {{
                 background: #0d1117;
@@ -757,21 +802,43 @@ class LogConsole(QWidget):
                 font-family: 'Menlo', 'Consolas', monospace;
                 font-size: 11px;
                 border: 1px solid {COLORS['border']};
-                border-top: none;
                 padding: 8px;
             }}
         """)
         layout.addWidget(self.log_area)
-        self._expanded = False
+        self._expanded = True
 
     def toggle(self):
         self._expanded = not self._expanded
         self.log_area.setVisible(self._expanded)
         arrow = "▼" if self._expanded else "▶"
-        self.header_btn.setText(f"  {arrow}  Developer Console")
+        self.header_btn.setText(f"  {arrow}  Log")
+
+    def _apply_filter(self):
+        lvl = self.level_filter.currentText()
+        q = self.search_edit.text().strip().lower()
+        self.log_area.clear()
+        for e in self._entries:
+            if lvl != "ALL" and e["level"].upper() != lvl:
+                continue
+            plain = e["plain"]
+            if q and q not in plain.lower():
+                continue
+            self.log_area.append(e["html"])
+        sb = self.log_area.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def _copy_all(self):
+        from PyQt6.QtWidgets import QApplication
+
+        lines = []
+        for e in self._entries:
+            lines.append(e["plain"])
+        QApplication.clipboard().setText("\n".join(lines))
 
     def log(self, message, level="info"):
         from datetime import datetime
+
         ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
         color_map = {
             "info": COLORS["text_secondary"],
@@ -782,13 +849,17 @@ class LogConsole(QWidget):
         }
         c = color_map.get(level, COLORS["text_secondary"])
         level_tag = level.upper().ljust(7)
-        self.log_area.append(
+        html = (
             f'<span style="color:{COLORS["text_muted"]}">[{ts}]</span> '
             f'<span style="color:{c}">{level_tag}</span> '
             f'<span style="color:{COLORS["text_primary"]}">{message}</span>'
         )
-        sb = self.log_area.verticalScrollBar()
-        sb.setValue(sb.maximum())
+        plain = f"[{ts}] {level.upper():7} {message}"
+        self._entries.append({"level": level, "html": html, "plain": plain})
+        if len(self._entries) > 5000:
+            self._entries = self._entries[-4000:]
+        self._apply_filter()
 
     def clear(self):
+        self._entries.clear()
         self.log_area.clear()
